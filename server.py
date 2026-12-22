@@ -9,12 +9,14 @@ needs no API key.
 """
 
 import httpx
+from datetime import datetime, timedelta, timezone
 from mcp.server.mcpserver import MCPServer
 
 mcp = MCPServer("weather")
 
 GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+EARTHQUAKE_URL = "https://earthquake.usgs.gov/fdsnws/event/1/query"
 TIMEOUT = 15.0
 
 # WMO weather interpretation codes used by Open-Meteo.
@@ -137,6 +139,82 @@ async def get_forecast(city: str, days: int = 3) -> str:
             f"{daily['temperature_2m_min'][i]}–{daily['temperature_2m_max'][i]} °C, "
             f"rain {daily['precipitation_sum'][i]} mm"
         )
+    return "\n".join(lines)
+
+
+@mcp.tool()
+async def get_earthquakes(
+    city: str,
+    radius_km: float = 250.0,
+    days: int = 7,
+    min_magnitude: float = 2.5,
+) -> str:
+    """Identify recent earthquakes near a city using USGS data.
+
+    Args:
+        city: City name, for example "Hyderabad" or "Tokyo".
+        radius_km: Search radius from the city, in kilometres (1 to 2000).
+        days: Number of recent days to search (1 to 30).
+        min_magnitude: Minimum earthquake magnitude (0 to 10).
+    """
+    radius_km = max(1.0, min(radius_km, 2000.0))
+    days = max(1, min(days, 30))
+    min_magnitude = max(0.0, min(min_magnitude, 10.0))
+
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            place = await geocode(client, city)
+            end = datetime.now(timezone.utc)
+            start = end - timedelta(days=days)
+            response = await client.get(
+                EARTHQUAKE_URL,
+                params={
+                    "format": "geojson",
+                    "latitude": place["latitude"],
+                    "longitude": place["longitude"],
+                    "maxradiuskm": radius_km,
+                    "starttime": start.date().isoformat(),
+                    "endtime": end.date().isoformat(),
+                    "minmagnitude": min_magnitude,
+                    "orderby": "time",
+                    "limit": 20,
+                },
+            )
+            response.raise_for_status()
+    except ValueError as err:
+        return str(err)
+    except httpx.HTTPError as err:
+        return f"Earthquake service error: {err}"
+
+    features = response.json().get("features", [])
+    location = place_label(place)
+    if not features:
+        return (
+            f"No earthquakes of magnitude {min_magnitude:g} or greater "
+            f"were identified within {radius_km:g} km of {location} "
+            f"in the last {days} day(s)."
+        )
+
+    lines = [
+        f"{len(features)} recent earthquake(s) identified within "
+        f"{radius_km:g} km of {location}:"
+    ]
+    for feature in features:
+        properties = feature.get("properties", {})
+        magnitude = properties.get("mag")
+        place_name = properties.get("place", "Location unavailable")
+        event_time = properties.get("time")
+        if event_time is not None:
+            timestamp = datetime.fromtimestamp(
+                event_time / 1000, tz=timezone.utc
+            ).strftime("%Y-%m-%d %H:%M UTC")
+        else:
+            timestamp = "Time unavailable"
+        lines.append(
+            f"- M {magnitude if magnitude is not None else '?'} — "
+            f"{place_name}; {timestamp}"
+        )
+    lines.append("Source: USGS Earthquake Hazards Program.")
     return "\n".join(lines)
 
 

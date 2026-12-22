@@ -6,10 +6,13 @@ A small weather server built with the official [MCP Python SDK](https://github.c
 | -------- | ------------------ | ------------------------------------------------- |
 | Tool     | `get_weather`      | Current temperature, humidity, wind and conditions |
 | Tool     | `get_forecast`     | Daily forecast for 1 to 7 days                    |
+| Tool     | `get_earthquakes`  | Recent earthquakes near a city from USGS           |
 | Resource | `weather://codes`  | Reference list of weather condition codes         |
 | Prompt   | `weather_briefing` | Reusable prompt that asks for a short briefing    |
 
 Weather data comes from [Open-Meteo](https://open-meteo.com), which needs no API key.
+Earthquake search data comes from the [USGS Earthquake Hazards Program](https://earthquake.usgs.gov/)
+and needs no API key.
 
 ## How MCP fits together
 

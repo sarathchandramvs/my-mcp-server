@@ -9,6 +9,11 @@ SERVER = str(Path(__file__).parent / "server.py")
 
 
 async def main() -> None:
+    city = input("Enter city name: ").strip()
+    if not city:
+        print("City name cannot be empty.")
+        return
+
     params = StdioServerParameters(command=sys.executable, args=[SERVER])
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
@@ -17,13 +22,24 @@ async def main() -> None:
             tools = await session.list_tools()
             print("Tools:", [t.name for t in tools.tools])
 
-            weather = await session.call_tool("get_weather", {"city": "Hyderabad"})
+            weather = await session.call_tool("get_weather", {"city": city})
             print(weather.content[0].text)
 
             forecast = await session.call_tool(
-                "get_forecast", {"city": "Hyderabad", "days": 3}
+                "get_forecast", {"city": city, "days": 3}
             )
             print(forecast.content[0].text)
+
+            earthquakes = await session.call_tool(
+                "get_earthquakes",
+                {
+                    "city": city,
+                    "radius_km": 250,
+                    "days": 7,
+                    "min_magnitude": 2.5,
+                },
+            )
+            print(earthquakes.content[0].text)
 
 
 asyncio.run(main())
