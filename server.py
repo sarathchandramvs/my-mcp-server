@@ -1,16 +1,22 @@
-"""A small weather MCP server.
+"""A small weather and earthquake MCP server.
 
-It exposes two tools (get_weather, get_forecast), one resource
+Tools: get_weather, get_forecast, get_earthquakes, record_earthquakes,
+get_earthquake_history and get_earthquake_alerts. It also has one resource
 (weather://codes) and one prompt (weather_briefing), which together show the
 three things an MCP server can offer: tools, resources and prompts.
 
-Weather data comes from Open-Meteo (https://open-meteo.com), which is free and
-needs no API key.
+Weather data comes from Open-Meteo (https://open-meteo.com) and earthquake
+data from the USGS (https://earthquake.usgs.gov). Both are free and need no
+API key. The earthquake logic lives in quakes.py.
 """
+
+import sqlite3
 
 import httpx
 from datetime import datetime, timedelta, timezone
 from mcp.server.mcpserver import MCPServer
+
+import quakes
 
 mcp = MCPServer("weather")
 
@@ -215,6 +221,219 @@ async def get_earthquakes(
             f"{place_name}; {timestamp}"
         )
     lines.append("Source: USGS Earthquake Hazards Program.")
+    return "\n".join(lines)
+
+
+def default_magnitude(city: str | None) -> float:
+    # A worldwide search returns thousands of tiny quakes, so start higher.
+    return 2.5 if city else 4.5
+
+
+def region_text(place: dict | None, radius_km: float) -> str:
+    if place:
+        return f"within {radius_km:g} km of {place_label(place)}"
+    return "worldwide"
+
+
+async def fetch_quakes(
+    hours: int, min_magnitude: float, city: str | None, radius_km: float
+) -> tuple[list[dict], dict | None]:
+    """Download quakes from USGS, near a city if one is given."""
+    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+        place = await geocode(client, city) if city else None
+        events = await quakes.fetch_events(
+            client,
+            hours,
+            min_magnitude,
+            latitude=place["latitude"] if place else None,
+            longitude=place["longitude"] if place else None,
+            radius_km=radius_km if place else None,
+        )
+    return events, place
+
+
+def save_quietly(events: list[dict]) -> str:
+    """Record events and describe the result. Never raises."""
+    try:
+        new = quakes.save_events(events)
+        total = quakes.count_recorded()
+    except (sqlite3.Error, OSError) as err:
+        return f"Could not save to the history database: {err}"
+    return (
+        f"Recorded {new} new event(s) in {quakes.db_path()} "
+        f"({total} in the history in total)."
+    )
+
+
+@mcp.tool()
+async def record_earthquakes(
+    hours: int = quakes.DEFAULT_HOURS,
+    min_magnitude: float | None = None,
+    city: str | None = None,
+    radius_km: float = 300.0,
+) -> str:
+    """Download recent earthquakes from USGS and save them to a local history.
+
+    Covers the last 76 hours by default. Run it regularly and the saved
+    history grows beyond that window. Events already saved are updated, not
+    duplicated.
+
+    Args:
+        hours: How many hours back to fetch (1 to 720). Default 76.
+        min_magnitude: Smallest magnitude to keep. Default 4.5 worldwide, or
+            2.5 when a city is given.
+        city: Optional city. Leave empty to cover the whole world.
+        radius_km: Search radius around the city in kilometres (1 to 2000).
+    """
+    hours = max(1, min(hours, quakes.MAX_HOURS))
+    radius_km = max(1.0, min(radius_km, 2000.0))
+    if min_magnitude is None:
+        min_magnitude = default_magnitude(city)
+
+    try:
+        events, place = await fetch_quakes(hours, min_magnitude, city, radius_km)
+    except ValueError as err:
+        return str(err)
+    except httpx.HTTPError as err:
+        return f"Earthquake service error: {err}"
+
+    lines = [
+        f"Fetched {len(events)} earthquake(s) of magnitude {min_magnitude:g} or "
+        f"more from the last {hours} h, {region_text(place, radius_km)}.",
+        save_quietly(events),
+    ]
+    if events:
+        lines.append("Strongest:")
+        strongest = sorted(events, key=lambda e: e["magnitude"], reverse=True)[:5]
+        lines.extend(f"- {quakes.format_event(e)}" for e in strongest)
+    return "\n".join(lines)
+
+
+@mcp.tool()
+async def get_earthquake_history(
+    hours: int = quakes.DEFAULT_HOURS,
+    min_magnitude: float | None = None,
+    city: str | None = None,
+    radius_km: float = 300.0,
+) -> str:
+    """Show earthquakes already saved in the local history, newest first.
+
+    This reads the saved history only. Use record_earthquakes to add new data.
+
+    Args:
+        hours: How many hours back to show (1 to 720). Default 76.
+        min_magnitude: Smallest magnitude to show. Default shows everything saved.
+        city: Optional city to filter by. Leave empty for all saved events.
+        radius_km: Radius around the city in kilometres (1 to 2000).
+    """
+    hours = max(1, min(hours, quakes.MAX_HOURS))
+    radius_km = max(1.0, min(radius_km, 2000.0))
+    min_magnitude = 0.0 if min_magnitude is None else min_magnitude
+
+    place = None
+    if city:
+        try:
+            async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+                place = await geocode(client, city)
+        except ValueError as err:
+            return str(err)
+        except httpx.HTTPError as err:
+            return f"Could not look up '{city}': {err}"
+
+    try:
+        events = quakes.load_events(
+            hours,
+            min_magnitude,
+            latitude=place["latitude"] if place else None,
+            longitude=place["longitude"] if place else None,
+            radius_km=radius_km if place else None,
+        )
+    except (sqlite3.Error, OSError) as err:
+        return f"Could not read the history database: {err}"
+
+    where = region_text(place, radius_km)
+    if not events:
+        return (
+            f"No saved earthquakes of magnitude {min_magnitude:g} or more from "
+            f"the last {hours} h, {where}. Run record_earthquakes first to "
+            "download and save some."
+        )
+
+    shown = events[:30]
+    lines = [
+        f"{len(events)} saved earthquake(s) of magnitude {min_magnitude:g} or "
+        f"more from the last {hours} h, {where}, newest first:"
+    ]
+    lines.extend(f"- {quakes.format_event(e)}" for e in shown)
+    if len(events) > len(shown):
+        lines.append(f"...and {len(events) - len(shown)} more.")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+async def get_earthquake_alerts(
+    hours: int = quakes.DEFAULT_HOURS,
+    min_magnitude: float | None = None,
+    city: str | None = None,
+    radius_km: float = 300.0,
+) -> str:
+    """Check recent earthquake activity and list any alerts.
+
+    Downloads and saves the last 76 hours (by default), then flags strong
+    earthquakes, aftershock sequences, tsunami flags, high USGS PAGER impact
+    levels and sharply rising activity. These describe what has already
+    happened. They are not predictions, because earthquakes cannot be predicted.
+
+    Args:
+        hours: How many hours back to analyse (1 to 720). Default 76.
+        min_magnitude: Smallest magnitude to include. Default 4.5 worldwide, or
+            2.5 when a city is given.
+        city: Optional city. Leave empty to cover the whole world.
+        radius_km: Search radius around the city in kilometres (1 to 2000).
+    """
+    hours = max(1, min(hours, quakes.MAX_HOURS))
+    radius_km = max(1.0, min(radius_km, 2000.0))
+    if min_magnitude is None:
+        min_magnitude = default_magnitude(city)
+
+    notes: list[str] = []
+    place = None
+    try:
+        events, place = await fetch_quakes(hours, min_magnitude, city, radius_km)
+        notes.append(save_quietly(events))
+    except ValueError as err:
+        return str(err)
+    except httpx.HTTPError as err:
+        if city:
+            return f"Earthquake service error: {err}"
+        try:
+            events = quakes.load_events(hours, min_magnitude)
+        except (sqlite3.Error, OSError):
+            return f"Earthquake service error: {err}"
+        notes.append(
+            f"Could not reach USGS ({err}); using the saved history instead, "
+            "which may be out of date."
+        )
+
+    lines = [
+        f"Earthquake alerts for the last {hours} h, {region_text(place, radius_km)}, "
+        f"magnitude {min_magnitude:g} or more ({len(events)} event(s) analysed)."
+    ]
+    alerts = sorted(
+        quakes.analyze(events, hours), key=lambda alert: alert[0] != "WARNING"
+    )
+    if alerts:
+        lines.extend(f"[{level}] {text}" for level, text in alerts)
+    else:
+        lines.append(
+            "No unusual activity: no strong earthquakes, tsunami flags, high "
+            "impact levels or sharp rise in activity."
+        )
+    if events:
+        strongest = max(events, key=lambda e: e["magnitude"])
+        lines.append(f"Strongest event: {quakes.format_event(strongest)}")
+    lines.extend(notes)
+    lines.append(quakes.DISCLAIMER)
     return "\n".join(lines)
 
 

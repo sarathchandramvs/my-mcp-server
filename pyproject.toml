@@ -13,7 +13,7 @@ dependencies = [
 my-mcp-server = "server:main"
 
 [tool.setuptools]
-py-modules = ["server"]
+py-modules = ["server", "quakes"]
 
 [build-system]
 requires = ["setuptools>=68"]

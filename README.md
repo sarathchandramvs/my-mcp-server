@@ -7,12 +7,33 @@ A small weather server built with the official [MCP Python SDK](https://github.c
 | Tool     | `get_weather`      | Current temperature, humidity, wind and conditions |
 | Tool     | `get_forecast`     | Daily forecast for 1 to 7 days                    |
 | Tool     | `get_earthquakes`  | Recent earthquakes near a city from USGS           |
+| Tool     | `record_earthquakes` | Download the last 76 hours (default) of earthquakes and save them locally |
+| Tool     | `get_earthquake_history` | Show the saved earthquake history, optionally near a city |
+| Tool     | `get_earthquake_alerts` | Refresh the data and list activity alerts          |
 | Resource | `weather://codes`  | Reference list of weather condition codes         |
 | Prompt   | `weather_briefing` | Reusable prompt that asks for a short briefing    |
 
 Weather data comes from [Open-Meteo](https://open-meteo.com), which needs no API key.
 Earthquake search data comes from the [USGS Earthquake Hazards Program](https://earthquake.usgs.gov/)
 and needs no API key.
+
+## Earthquake recording and alerts
+
+The earthquake code lives in `quakes.py`.
+
+- `record_earthquakes` downloads the last 76 hours (change it with `hours`, up to 720) and saves every event in a local SQLite file, `~/.my-mcp-server/quakes.db`. Set the `QUAKE_DB` environment variable to use another location. Running it regularly grows the history beyond 76 hours, and events already saved are never duplicated.
+- `get_earthquake_history` reads that saved history, newest first, optionally filtered by city, radius and magnitude.
+- `get_earthquake_alerts` refreshes the data, then flags: strong earthquakes (M5 and above) with a count of nearby aftershocks, USGS tsunami flags, high USGS PAGER impact levels, and a sharp rise in the number of quakes.
+
+Leave `city` empty to cover the whole world (magnitude 4.5 and above by default). With a city, the default is magnitude 2.5 and above within 300 km.
+
+**These are not predictions.** Nobody can currently predict when or where an earthquake will happen or how big it will be. The alerts only summarise what has already been recorded. For official warnings, follow USGS or your national seismology agency.
+
+Example questions to ask Claude once the server is connected:
+
+- "Record the last 76 hours of earthquakes worldwide."
+- "Any earthquake alerts near Tokyo?"
+- "Show the saved earthquake history near Hyderabad."
 
 ## How MCP fits together
 
